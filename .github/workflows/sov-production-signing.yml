@@ -115,6 +115,54 @@ jobs:
           if re.search(r"^application-debuggable(?:\s|$)", text, re.M):
               raise SystemExit("Debuggable APK is not permitted")
           PY
+          # Prevent R8 from silently breaking Gson-reflected database fields.
+          python3 - <<'PY'
+          import gzip, json, struct, zipfile
+          with zipfile.ZipFile("app-release-unsigned.apk") as apk:
+              for stem in ("baza_velebit_2026_android_v2.json", "katastar_crospeleo_2026_android_v1.json"):
+                  path = next((p for p in ("assets/" + stem + ".gz", "assets/" + stem) if p in apk.namelist()), None)
+                  if not path:
+                      raise SystemExit("Required database missing: " + stem)
+                  raw = apk.read(path)
+                  data = json.loads(gzip.decompress(raw) if raw.startswith(b"\x1f\x8b") else raw)
+                  if not isinstance(data.get("records"), list) or not data["records"] or not isinstance(data.get("stats"), dict):
+                      raise SystemExit("Invalid database envelope: " + stem)
+                  print(stem + ": " + str(len(data["records"])) + " records")
+              expected = {
+                  "DatasetEnvelope": {"schema_version", "generated_at_utc", "source_file", "stats", "records"},
+                  "DatasetStats": {"records_total", "records_valid_coordinates", "records_invalid_coordinates", "status_counts", "object_type_counts", "field_task_counts"},
+                  "SpeleoRecord": {"id", "name", "location", "cadastre", "classification", "metrics", "condition", "research", "content"},
+                  "Location": {"lat", "lon", "county", "municipality", "nearest_place", "locality"},
+              }
+              fields = {k:set() for k in expected}
+              for path in apk.namelist():
+                  if not (path.startswith("classes") and path.endswith(".dex")):
+                      continue
+                  dex = apk.read(path)
+                  u32 = lambda pos: struct.unpack_from("<I", dex, pos)[0]
+                  string_off = u32(60)
+                  type_off = u32(68)
+                  field_count, field_off = struct.unpack_from("<II", dex, 80)
+                  def string(idx):
+                      pos = u32(string_off + idx*4)
+                      while dex[pos] & 128:
+                          pos += 1
+                      pos += 1
+                      return dex[pos:dex.index(0, pos)].decode("utf-8", "replace")
+                  def type_name(idx):
+                      return string(u32(type_off + idx*4))
+                  for i in range(field_count):
+                      owner, _, name = struct.unpack_from("<HHI", dex, field_off+i*8)
+                      desc = type_name(owner)
+                      if desc.startswith("Lcom/darko/speleov1/model/"):
+                          model = desc.rsplit("/", 1)[-1].removesuffix(";")
+                          if model in fields:
+                              fields[model].add(string(name))
+              for model, required in expected.items():
+                  if not required <= fields[model]:
+                      raise SystemExit("Database Gson schema removed or renamed: " + model + "; missing " + ", ".join(sorted(required-fields[model])))
+              print("Database assets and reflected DEX schema verified.")
+          PY
           "$tools/apksigner" sign --ks production.p12 --ks-type PKCS12 --ks-key-alias sov --ks-pass env:SOV_KEYSTORE_PASSWORD --key-pass env:SOV_KEYSTORE_PASSWORD --out app-release.apk app-release-unsigned.apk
           "$tools/apksigner" verify --verbose --print-certs app-release.apk > signature-check.txt
           cat signature-check.txt
