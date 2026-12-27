@@ -1,0 +1,158 @@
+name: SOV Field - production signing
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Validate the key, or sign a draft release"
+        type: choice
+        options:
+          - verify-key
+          - sign-draft
+        default: verify-key
+      tag:
+        description: "Draft release tag, e.g. v2.1.1 (sign-draft only)"
+        type: string
+        required: false
+      publish:
+        description: "Publish as latest after all checks (otherwise keep draft)"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: sov-production-signing
+  cancel-in-progress: false
+jobs:
+  sign:
+    # Never run the production signer on PRs or alternate branches.
+    if: github.ref == 'refs/heads/main' && github.actor == 'darkoj-create'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TAG: ${{ inputs.tag }}
+      MODE: ${{ inputs.mode }}
+      PUBLISH: ${{ inputs.publish }}
+      EXPECTED_CERT: "0e050d2a3829fa2fcace380fa81eb8640083192454ad725ee34d86b1663fefd2"
+      EXPECTED_PACKAGE: "com.darko.speleov1admin"
+    steps:
+      - name: Validate release input and prepare private workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 "$RUNNER_TEMP/sov-release"
+          if [[ "$MODE" == sign-draft ]]; then
+            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Use a version tag such as v2.1.1"; exit 1; }
+          elif [[ "$MODE" != verify-key ]]; then
+            exit 1
+          fi
+      - name: Verify the original production certificate before use
+        shell: bash
+        env:
+          SOV_KEYSTORE_B64: ${{ secrets.SOV_KEYSTORE_B64 }}
+          SOV_KEYSTORE_PASSWORD: ${{ secrets.SOV_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$SOV_KEYSTORE_B64" && -n "$SOV_KEYSTORE_PASSWORD" ]] || { echo "::error::Configure SOV_KEYSTORE_B64 and SOV_KEYSTORE_PASSWORD in Actions Secrets"; exit 1; }
+          printf '%s' "$SOV_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/sov-release/production.p12"
+          actual="$(keytool -exportcert -alias sov -keystore "$RUNNER_TEMP/sov-release/production.p12" -storetype PKCS12 -storepass:env SOV_KEYSTORE_PASSWORD | sha256sum | cut -d ' ' -f1)"
+          [[ "$actual" == "$EXPECTED_CERT" ]] || { echo "::error::Production certificate mismatch. Nothing has been published."; exit 1; }
+          echo "Original SOV certificate verified."
+      - name: Download candidate from a private draft and check previous version
+        if: inputs.mode == 'sign-draft'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sov-release"
+          repo="$GITHUB_REPOSITORY"
+          gh release view "$TAG" --repo "$repo" --json isDraft,assets > draft.json
+          jq -e '.isDraft and ([.assets[].name] | sort == ["app-release-unsigned.apk","update.json"])' draft.json >/dev/null || {
+            echo "::error::Draft must contain exactly app-release-unsigned.apk and update.json; no published releases are accepted."; exit 1;
+          }
+          gh release download "$TAG" --repo "$repo" --pattern app-release-unsigned.apk --pattern update.json --dir .
+          latest="$(gh api "repos/$repo/releases/latest" --jq .tag_name)"
+          [[ -n "$latest" && "$latest" != "$TAG" ]]
+          gh release download "$latest" --repo "$repo" --pattern update.json --output previous-update.json
+          jq -e --arg version "${TAG#v}" '
+            .versionName == $version and .apkFileName == "app-release.apk" and
+            (.versionCode | type == "number") and (.versionCode > 0) and
+            (.versionCode == (.versionCode | floor)) and (.versionCode <= 2100000000)
+          ' update.json >/dev/null
+          previous="$(jq -er '.versionCode | numbers | select(. > 0)' previous-update.json)"
+          candidate="$(jq -er '.versionCode' update.json)"
+          [[ "$candidate" -gt "$previous" ]] || { echo "::error::versionCode must be greater than the latest published version."; exit 1; }
+          echo "Version code $candidate follows $previous."
+      - name: Sign and validate APK package, version, alignment and certificate
+        if: inputs.mode == 'sign-draft'
+        shell: bash
+        env:
+          SOV_KEYSTORE_PASSWORD: ${{ secrets.SOV_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/sov-release"
+          tools="$(find "${ANDROID_HOME:?}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          [[ -x "$tools/apksigner" && -x "$tools/aapt" && -x "$tools/zipalign" ]]
+          if "$tools/apksigner" verify app-release-unsigned.apk >/dev/null 2>&1; then
+            echo "::error::Expected an unsigned production APK, not an already-signed APK."; exit 1
+          fi
+          "$tools/zipalign" -c -p 4 app-release-unsigned.apk
+          "$tools/aapt" dump badging app-release-unsigned.apk > candidate-badging.txt
+          python3 - <<'PY'
+          import json, os, re
+          meta = json.load(open("update.json"))
+          text = open("candidate-badging.txt").read()
+          match = re.search(r"^package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']+)'", text, re.M)
+          if not match or match.groups() != (os.environ["EXPECTED_PACKAGE"], str(meta["versionCode"]), meta["versionName"]):
+              raise SystemExit("Package ID or APK version does not match the production metadata")
+          if re.search(r"^application-debuggable(?:\s|$)", text, re.M):
+              raise SystemExit("Debuggable APK is not permitted")
+          PY
+          "$tools/apksigner" sign --ks production.p12 --ks-type PKCS12 --ks-key-alias sov --ks-pass env:SOV_KEYSTORE_PASSWORD --key-pass env:SOV_KEYSTORE_PASSWORD --out app-release.apk app-release-unsigned.apk
+          "$tools/apksigner" verify --verbose --print-certs app-release.apk > signature-check.txt
+          [[ "$(grep -c '^Signer #[0-9][0-9]* certificate SHA-256 digest:' signature-check.txt)" == 1 ]]
+          actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' signature-check.txt | tr '[:upper:]' '[:lower:]')"
+          [[ "$actual" == "$EXPECTED_CERT" ]] || { echo "::error::Signed APK has the wrong certificate."; exit 1; }
+          "$tools/zipalign" -c -p 4 app-release.apk
+          "$tools/aapt" dump badging app-release.apk | grep '^package:' > signed-package.txt
+          grep '^package:' candidate-badging.txt > unsigned-package.txt
+          cmp signed-package.txt unsigned-package.txt
+          sha256sum app-release.apk
+          echo "Verified production APK. Ready for draft upload."
+      - name: Remove private key before uploading anything
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/sov-release/production.p12"
+      - name: Attach verified APK, remove unsigned draft asset and optionally publish
+        if: inputs.mode == 'sign-draft'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sov-release"
+          repo="$GITHUB_REPOSITORY"
+          gh release view "$TAG" --repo "$repo" --json isDraft,assets > current-draft.json
+          jq -e '.isDraft and ([.assets[].name] | sort == ["app-release-unsigned.apk","update.json"])' current-draft.json >/dev/null
+          gh release upload "$TAG" --repo "$repo" app-release.apk
+          gh release view "$TAG" --repo "$repo" --json isDraft,assets > uploaded.json
+          jq -e --argjson bytes "$(stat -c %s app-release.apk)" '.isDraft and any(.assets[]; .name == "app-release.apk" and .size == $bytes)' uploaded.json >/dev/null
+          gh release delete-asset "$TAG" app-release-unsigned.apk --repo "$repo" --yes
+          gh release view "$TAG" --repo "$repo" --json isDraft,assets > final-draft.json
+          jq -e '.isDraft and ([.assets[].name] | sort == ["app-release.apk","update.json"])' final-draft.json >/dev/null
+          if [[ "$PUBLISH" == true ]]; then
+            latest="$(gh api "repos/$repo/releases/latest" --jq .tag_name)"
+            gh release download "$latest" --repo "$repo" --pattern update.json --output current-latest.json
+            [[ "$(jq -er '.versionCode' update.json)" -gt "$(jq -er '.versionCode' current-latest.json)" ]] || { echo "::error::A newer version was published in the meantime."; exit 1; }
+            gh release edit "$TAG" --repo "$repo" --draft=false --latest --prerelease=false
+            echo "Published verified update: $TAG"
+          else
+            echo "Draft $TAG contains the verified production APK. Test it before publishing."
+          fi
+      - name: Clean private runner workspace
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/sov-release"
