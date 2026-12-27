@@ -94,7 +94,11 @@ jobs:
           set -euo pipefail
           umask 077
           cd "$RUNNER_TEMP/sov-release"
-          tools="$(find "${ANDROID_HOME:?}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          tools="${ANDROID_HOME:?}/build-tools/35.0.0"
+          if [[ ! -x "$tools/apksigner" ]]; then
+            sdkmanager "build-tools;35.0.0" >/dev/null
+          fi
+          echo "Using Android build-tools 35.0.0."
           [[ -x "$tools/apksigner" && -x "$tools/aapt" && -x "$tools/zipalign" ]]
           if "$tools/apksigner" verify app-release-unsigned.apk >/dev/null 2>&1; then
             echo "::error::Expected an unsigned production APK, not an already-signed APK."; exit 1
@@ -113,11 +117,13 @@ jobs:
           PY
           "$tools/apksigner" sign --ks production.p12 --ks-type PKCS12 --ks-key-alias sov --ks-pass env:SOV_KEYSTORE_PASSWORD --key-pass env:SOV_KEYSTORE_PASSWORD --out app-release.apk app-release-unsigned.apk
           "$tools/apksigner" verify --verbose --print-certs app-release.apk > signature-check.txt
-          [[ "$(grep -c '^Signer #[0-9][0-9]* certificate SHA-256 digest:' signature-check.txt)" == 1 ]]
+          cat signature-check.txt
+          [[ "$(grep -c '^Signer #[0-9][0-9]* certificate SHA-256 digest:' signature-check.txt)" == 1 ]] || { echo "::error::Unrecognized signer output or multiple signers."; exit 1; }
           actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' signature-check.txt | tr '[:upper:]' '[:lower:]')"
           [[ "$actual" == "$EXPECTED_CERT" ]] || { echo "::error::Signed APK has the wrong certificate."; exit 1; }
           "$tools/zipalign" -c -p 4 app-release.apk
-          "$tools/aapt" dump badging app-release.apk | grep '^package:' > signed-package.txt
+          "$tools/aapt" dump badging app-release.apk > signed-badging.txt
+          grep '^package:' signed-badging.txt > signed-package.txt
           grep '^package:' candidate-badging.txt > unsigned-package.txt
           cmp signed-package.txt unsigned-package.txt
           sha256sum app-release.apk
